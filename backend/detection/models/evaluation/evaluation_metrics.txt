@@ -1,0 +1,13 @@
+Weak-label ML Evaluation
+
+
+Precision: 0.1613
+Recall:    0.5000
+F1-score:  0.2439
+Accuracy:  0.8984
+Support:   10
+
+Confusion Matrix
+                 Pred Normal    Pred Anomaly
+Actual Normal     269           26
+Actual Anomaly    5             5
