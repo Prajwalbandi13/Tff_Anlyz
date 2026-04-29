@@ -1177,13 +1177,35 @@ This is useful for quick backend-only analysis runs without opening the web UI.
 
 ## 16. Suggested Run Entry Points
 
-The repository does not currently include a dependency or startup guide, so the commands below are based on the code structure.
+Install dependencies from the repository root:
+
+```bash
+pip install -r requirements.txt
+```
 
 Web UI:
+
+From the repository root:
 
 ```bash
 python backend/web/app.py
 ```
+
+Or, if your terminal is already inside `backend`:
+
+```bash
+python web/app.py
+```
+
+Then open:
+
+```text
+http://127.0.0.1:5000
+```
+
+Do not start this project with `uvicorn api.main:app`. This codebase is a Flask
+application in `backend/web/app.py`; there is no `api` package or FastAPI ASGI
+entrypoint.
 
 Terminal-only analysis:
 

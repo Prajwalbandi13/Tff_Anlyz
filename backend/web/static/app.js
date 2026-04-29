@@ -16,6 +16,7 @@ const els = {
   alertStatusFilter: document.getElementById("alertStatusFilter"),
   riskScore: document.getElementById("riskScore"),
   riskLevel: document.getElementById("riskLevel"),
+  riskCard: document.getElementById("riskCard"),
   summaryPackets: document.getElementById("summaryPackets"),
   summaryBytes: document.getElementById("summaryBytes"),
   summaryAlerts: document.getElementById("summaryAlerts"),
@@ -79,13 +80,23 @@ function escapeHtml(value) {
 }
 
 function getFilters() {
+  // Filters used for dashboard-wide data (summary, alerts, hosts, charts)
   return new URLSearchParams({
     range: els.rangeSelect.value,
     query: els.queryInput.value.trim(),
     protocol: els.protocolFilter.value,
     severity: els.severityFilter.value,
     alert_status: els.alertStatusFilter.value,
-    limit: "20",
+  });
+}
+
+function getPacketFilters() {
+  // Keep the live packet feed focused on the latest 60 matching packets.
+  return new URLSearchParams({
+    range: els.rangeSelect.value,
+    query: els.queryInput.value.trim(),
+    protocol: els.protocolFilter.value,
+    limit: "60",
   });
 }
 
@@ -112,13 +123,30 @@ function updateStatus(status) {
   els.packetCount.textContent = `${formatNumber(status.packet_count)} total packets`;
 }
 
+function riskClassForScore(score) {
+  const value = Number(score || 0);
+  if (value < 40) return "risk-low";
+  if (value < 70) return "risk-medium";
+  return "risk-high";
+}
+
+function renderRisk(score, label) {
+  const value = Number(score || 0);
+  els.riskScore.textContent = value;
+  els.riskLevel.textContent = label || (value < 40 ? "Low" : value < 70 ? "Moderate" : "High");
+  els.riskCard.classList.remove("risk-low", "risk-medium", "risk-high");
+  els.riskCard.classList.add(riskClassForScore(value));
+}
+
 function renderSummary(data) {
   const summary = data.summary || {};
   const risk = data.risk || {};
   const breakdown = data.status_breakdown || {};
+  const detectorBreakdown = risk.detector_breakdown || {};
+  const riskWindow = risk.window_seconds ?? 3;
+  const riskNote = `${risk.level ?? "Low"} | ${riskWindow}s traffic ${detectorBreakdown.traffic_score ?? 0} | alerts ${summary.alert_count ?? 0}`;
 
-  els.riskScore.textContent = risk.score ?? 0;
-  els.riskLevel.textContent = risk.level ?? "Low";
+  renderRisk(risk.score ?? 0, riskNote);
   els.summaryPackets.textContent = formatNumber(summary.packet_count);
   els.summaryBytes.textContent = formatBytes(summary.total_bytes);
   els.summaryAlerts.textContent = formatNumber(summary.alert_count);
@@ -422,13 +450,15 @@ async function refreshDashboard() {
   renderMiniList(els.topDomains, data.top_domains || [], "domain");
   renderAlerts(data.alerts || []);
   renderHosts(data.hosts || []);
-  renderPackets(data.packets || []);
+
+  // Load packet rows separately so we can request more than the dashboard limit.
+  const packets = await fetchJson(`/api/packets?${getPacketFilters().toString()}`);
+  renderPackets(packets || []);
 }
 
 async function runLiveAnalysis() {
   const data = await fetchJson("/api/analyze", { method: "POST" });
-  els.riskScore.textContent = data.risk_score ?? 0;
-  els.riskLevel.textContent = `${data.risk_level || "Low"} | ${data.alert_count || 0} live alerts`;
+  renderRisk(data.risk_score ?? 0, `${data.risk_level || "Low"} | ${data.alert_count || 0} live alerts`);
   await refreshDashboard();
 }
 
@@ -438,7 +468,7 @@ function scheduleRefresh() {
     refreshDashboard().catch(() => {
       els.statusText.textContent = "Disconnected";
     });
-  }, 5000);
+  }, 3000);
 }
 
 els.startBtn.addEventListener("click", async () => {

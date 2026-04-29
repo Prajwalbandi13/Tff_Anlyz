@@ -4,7 +4,7 @@ Web UI + API for live packet capture, incident triage, host inventory, and repor
 
 from flask import Flask, jsonify, render_template, request
 
-from analysis.engine import analyze_current_flows
+from analysis.engine import analyze_current_flows, calculate_risk_from_alerts, risk_level_for_score
 from capture.controller import get_status, restart_capture, start_capture, stop_capture
 from detection.ml_based import MIN_TRAIN_SAMPLES
 from preprocessing.feature_extractor import FEATURE_WINDOW
@@ -32,6 +32,8 @@ from storage.database import (
 app = Flask(__name__, template_folder="templates", static_folder="static")
 initialize_database()
 
+LIVE_RISK_WINDOW_SECONDS = 3
+
 
 def _range_seconds(default=3600):
     try:
@@ -40,7 +42,7 @@ def _range_seconds(default=3600):
         return default
 
 
-def _limit(default=50, maximum=500):
+def _limit(default=50, maximum=10000):
     try:
         return min(max(int(request.args.get("limit", default)), 1), maximum)
     except (TypeError, ValueError):
@@ -102,7 +104,7 @@ def api_reset_history():
 def packets():
     return jsonify(
         fetch_recent_packets(
-            limit=_limit(default=100, maximum=500),
+            limit=_limit(default=60, maximum=60),
             range_seconds=_range_seconds(),
             query=request.args.get("query"),
             protocol=request.args.get("protocol"),
@@ -135,24 +137,36 @@ def api_dashboard():
         persist_features_for_ml=False,
         auto_train_ml=False,
     )
+    summary = fetch_dashboard_summary(range_seconds)
+    live_risk_summary = fetch_dashboard_summary(LIVE_RISK_WINDOW_SECONDS)
+    visible_alerts = fetch_alerts(
+        limit=_limit(default=100, maximum=500),
+        range_seconds=range_seconds,
+        status=alert_status,
+        severity=severity,
+        query=query,
+    )
+    risk_alerts = _dedupe_risk_alerts(
+        live_analysis["rule_alerts"] + live_analysis["stat_alerts"]
+    )
+    risk_score, risk_level, risk_breakdown = _calculate_live_dashboard_risk(
+        live_risk_summary,
+        LIVE_RISK_WINDOW_SECONDS,
+        risk_alerts,
+    )
     return jsonify(
         {
             "status": get_status(),
             "range_seconds": range_seconds,
-            "summary": fetch_dashboard_summary(range_seconds),
+            "summary": summary,
             "risk": {
-                "score": live_analysis["risk_score"],
-                "level": live_analysis["risk_level"],
-                "detector_breakdown": live_analysis["detector_breakdown"],
+                "score": risk_score,
+                "level": risk_level,
+                "detector_breakdown": risk_breakdown,
+                "window_seconds": LIVE_RISK_WINDOW_SECONDS,
                 "threat_insights": live_analysis["threat_insights"],
             },
-            "alerts": fetch_alerts(
-                limit=_limit(default=20, maximum=100),
-                range_seconds=range_seconds,
-                status=alert_status,
-                severity=severity,
-                query=query,
-            ),
+            "alerts": visible_alerts[:20],
             "status_breakdown": fetch_alert_status_breakdown(range_seconds),
             "hosts": fetch_host_inventory(
                 range_seconds=range_seconds,
@@ -160,7 +174,7 @@ def api_dashboard():
                 query=query,
             ),
             "packets": fetch_recent_packets(
-                limit=_limit(default=50, maximum=200),
+                limit=_limit(default=50, maximum=10000),
                 range_seconds=range_seconds,
                 query=query,
                 protocol=protocol,
@@ -175,6 +189,62 @@ def api_dashboard():
             "top_domains": fetch_top_domains(range_seconds, limit=8),
         }
     )
+
+
+def _dedupe_risk_alerts(alerts):
+    seen = set()
+    deduped = []
+    for alert in alerts:
+        key = (
+            alert.get("type"),
+            alert.get("src_ip"),
+            alert.get("dst_ip"),
+            alert.get("time_window") or alert.get("last_seen") or alert.get("timestamp"),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(alert)
+    return deduped
+
+
+def _calculate_live_dashboard_risk(summary, range_seconds, alerts):
+    alert_score, _alert_level, breakdown = calculate_risk_from_alerts(alerts)
+    traffic_score, traffic_breakdown = _traffic_risk_score(summary, range_seconds)
+
+    score = traffic_score + (alert_score * 0.8)
+
+    score = int(min(round(score), 100))
+    breakdown["alert_score"] = int(round(alert_score))
+    breakdown["traffic_score"] = int(round(traffic_score))
+    breakdown.update(traffic_breakdown)
+    return score, risk_level_for_score(score), breakdown
+
+
+def _traffic_risk_score(summary, range_seconds):
+    packet_count = float(summary.get("packet_count") or 0)
+    total_bytes = float(summary.get("total_bytes") or 0)
+    host_touch_count = float(summary.get("host_touch_count") or 0)
+    unique_domains = float(summary.get("unique_domains") or 0)
+    seconds = max(float(range_seconds or 1), 1.0)
+
+    packet_rate = packet_count / seconds
+    byte_rate = total_bytes / seconds
+
+    packet_component = min(packet_rate * 9, 32)
+    byte_component = min(byte_rate / 2048, 18)
+    host_component = min(host_touch_count * 2, 12)
+    domain_component = min(unique_domains * 2, 8)
+
+    score = packet_component + byte_component + host_component + domain_component
+    return min(score, 70), {
+        "packet_rate": round(packet_rate, 3),
+        "byte_rate": round(byte_rate, 1),
+        "traffic_packet_score": int(round(packet_component)),
+        "traffic_byte_score": int(round(byte_component)),
+        "traffic_host_score": int(round(host_component)),
+        "traffic_domain_score": int(round(domain_component)),
+    }
 
 
 @app.route("/api/alerts")

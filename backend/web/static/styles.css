@@ -274,6 +274,18 @@ textarea {
   background: linear-gradient(160deg, rgba(26, 72, 87, 0.92), rgba(11, 20, 32, 0.96));
 }
 
+.kpi-card.risk-low {
+  background: linear-gradient(160deg, rgba(34, 139, 34, 0.92), rgba(11, 20, 32, 0.96)); /* green */
+}
+
+.kpi-card.risk-medium {
+  background: linear-gradient(160deg, rgba(255, 215, 0, 0.92), rgba(11, 20, 32, 0.96)); /* yellow */
+}
+
+.kpi-card.risk-high {
+  background: linear-gradient(160deg, rgba(220, 20, 60, 0.92), rgba(11, 20, 32, 0.96)); /* red */
+}
+
 .kpi-label {
   color: var(--muted);
   font-size: 13px;
@@ -328,6 +340,11 @@ textarea {
 
 .table-scroll {
   overflow-x: auto;
+}
+
+.tab-panel[data-tab-panel="packets"] .table-scroll {
+  max-height: 560px;
+  overflow-y: auto;
 }
 
 table {

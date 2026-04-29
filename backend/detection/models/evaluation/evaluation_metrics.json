@@ -1,15 +1,15 @@
 {
   "label_source": "non_ml_alert_windows",
   "available": true,
-  "support": 10,
-  "precision": 0.16129032258064516,
+  "support": 16,
+  "precision": 0.15384615384615385,
   "recall": 0.5,
-  "f1_score": 0.24390243902439024,
-  "accuracy": 0.898360655737705,
+  "f1_score": 0.23529411764705882,
+  "accuracy": 0.8996138996138996,
   "confusion_matrix": {
-    "tn": 269,
-    "fp": 26,
-    "fn": 5,
-    "tp": 5
+    "tn": 458,
+    "fp": 44,
+    "fn": 8,
+    "tp": 8
   }
 }

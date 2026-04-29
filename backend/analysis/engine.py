@@ -144,7 +144,7 @@ def _filter_recent_alerts(alerts, latest_window, lookback_seconds=RECENT_WINDOW_
     return [a for a in alerts if float(a.get("time_window", 0)) >= threshold]
 
 
-def _risk_from_alerts(alerts):
+def calculate_risk_from_alerts(alerts):
     """
     Calibrated score: weighted recent alerts with category caps.
     """
@@ -176,20 +176,25 @@ def _risk_from_alerts(alerts):
     else:
         score = min(score, 85)
 
-    if score < 15:
-        level = "Low"
-    elif score < 40:
-        level = "Moderate"
-    elif score < 70:
-        level = "Elevated"
-    else:
-        level = "High"
+    level = risk_level_for_score(score)
 
     return int(min(score, 100)), level, {
         "rule_alerts": rule_count,
         "statistical_alerts": stat_count,
         "ml_alerts": ml_count,
     }
+
+
+def risk_level_for_score(score):
+    if score < 40:
+        return "Low"
+    if score < 70:
+        return "Moderate"
+    return "High"
+
+
+def _risk_from_alerts(alerts):
+    return calculate_risk_from_alerts(alerts)
 
 
 def _build_threat_insights(alerts):
