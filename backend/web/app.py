@@ -2,6 +2,8 @@
 Web UI + API for live packet capture, incident triage, host inventory, and reporting.
 """
 
+from time import time
+
 from flask import Flask, jsonify, render_template, request
 
 from analysis.engine import analyze_current_flows, calculate_risk_from_alerts, risk_level_for_score
@@ -19,12 +21,16 @@ from storage.database import (
     fetch_dashboard_summary,
     fetch_host_details,
     fetch_host_inventory,
+    fetch_domain_risk,
+    fetch_live_risk_metrics,
     fetch_protocol_mix,
     fetch_recent_packets,
     fetch_top_domains,
     fetch_traffic_timeline,
     initialize_database,
+    reset_runtime_capture_data,
     update_alert,
+    upsert_domain_risk,
     upsert_host_profile,
 )
 
@@ -32,7 +38,10 @@ from storage.database import (
 app = Flask(__name__, template_folder="templates", static_folder="static")
 initialize_database()
 
-LIVE_RISK_WINDOW_SECONDS = 3
+LIVE_RISK_CURRENT_PACKETS = 30
+LIVE_RISK_BASELINE_PACKETS = 90
+_LAST_LIVE_RISK_SCORE = None
+_LAST_LIVE_RISK_AT = 0.0
 
 
 def _range_seconds(default=3600):
@@ -138,7 +147,10 @@ def api_dashboard():
         auto_train_ml=False,
     )
     summary = fetch_dashboard_summary(range_seconds)
-    live_risk_summary = fetch_dashboard_summary(LIVE_RISK_WINDOW_SECONDS)
+    live_risk_metrics = fetch_live_risk_metrics(
+        current_packet_count=LIVE_RISK_CURRENT_PACKETS,
+        baseline_packet_count=LIVE_RISK_BASELINE_PACKETS,
+    )
     visible_alerts = fetch_alerts(
         limit=_limit(default=100, maximum=500),
         range_seconds=range_seconds,
@@ -146,14 +158,16 @@ def api_dashboard():
         severity=severity,
         query=query,
     )
-    risk_alerts = _dedupe_risk_alerts(
-        live_analysis["rule_alerts"] + live_analysis["stat_alerts"]
+    risk_alerts = _recent_risk_alerts(
+        _dedupe_risk_alerts(live_analysis["rule_alerts"] + live_analysis["stat_alerts"]),
+        60,
     )
     risk_score, risk_level, risk_breakdown = _calculate_live_dashboard_risk(
-        live_risk_summary,
-        LIVE_RISK_WINDOW_SECONDS,
+        live_risk_metrics,
         risk_alerts,
     )
+    domain_intelligence = _log_domain_risk_intelligence(live_risk_metrics, risk_score, risk_breakdown)
+    domain_warning = _domain_warning_for_current_target(risk_breakdown.get("top_target"))
     return jsonify(
         {
             "status": get_status(),
@@ -163,7 +177,10 @@ def api_dashboard():
                 "score": risk_score,
                 "level": risk_level,
                 "detector_breakdown": risk_breakdown,
-                "window_seconds": LIVE_RISK_WINDOW_SECONDS,
+                "current_packets": LIVE_RISK_CURRENT_PACKETS,
+                "baseline_packets": LIVE_RISK_BASELINE_PACKETS,
+                "domain_intelligence": domain_intelligence,
+                "domain_warning": domain_warning,
                 "threat_insights": live_analysis["threat_insights"],
             },
             "alerts": visible_alerts[:20],
@@ -208,42 +225,176 @@ def _dedupe_risk_alerts(alerts):
     return deduped
 
 
-def _calculate_live_dashboard_risk(summary, range_seconds, alerts):
-    alert_score, _alert_level, breakdown = calculate_risk_from_alerts(alerts)
-    traffic_score, traffic_breakdown = _traffic_risk_score(summary, range_seconds)
+def _recent_risk_alerts(alerts, window_seconds):
+    cutoff = time() - window_seconds
+    recent = []
+    for alert in alerts:
+        seen_at = alert.get("last_seen") or alert.get("timestamp") or alert.get("time_window") or 0
+        try:
+            if float(seen_at) >= cutoff:
+                recent.append(alert)
+        except (TypeError, ValueError):
+            continue
+    return recent
 
-    score = traffic_score + (alert_score * 0.8)
+
+def _calculate_live_dashboard_risk(metrics, alerts):
+    alert_score, _alert_level, breakdown = calculate_risk_from_alerts(alerts)
+    traffic_score, traffic_breakdown = _traffic_risk_score(metrics)
+
+    raw_score = traffic_score + (alert_score * 0.55)
+    score = _smooth_live_risk(raw_score)
 
     score = int(min(round(score), 100))
     breakdown["alert_score"] = int(round(alert_score))
     breakdown["traffic_score"] = int(round(traffic_score))
+    breakdown["raw_score"] = int(round(min(raw_score, 100)))
     breakdown.update(traffic_breakdown)
     return score, risk_level_for_score(score), breakdown
 
 
-def _traffic_risk_score(summary, range_seconds):
-    packet_count = float(summary.get("packet_count") or 0)
-    total_bytes = float(summary.get("total_bytes") or 0)
-    host_touch_count = float(summary.get("host_touch_count") or 0)
-    unique_domains = float(summary.get("unique_domains") or 0)
-    seconds = max(float(range_seconds or 1), 1.0)
+def _log_domain_risk_intelligence(metrics, risk_score, breakdown):
+    current = metrics["current"]
+    top_targets = current.get("top_targets") or []
+    logged = []
 
-    packet_rate = packet_count / seconds
-    byte_rate = total_bytes / seconds
+    for item in top_targets:
+        target = item.get("target")
+        if not target or target == "unknown":
+            continue
 
-    packet_component = min(packet_rate * 9, 32)
-    byte_component = min(byte_rate / 2048, 18)
-    host_component = min(host_touch_count * 2, 12)
-    domain_component = min(unique_domains * 2, 8)
+        target_score = _score_target_risk(item, risk_score, breakdown)
+        category = _category_for_domain_score(target_score)
+        reason = _domain_risk_reason(item, target_score, breakdown)
+        record = upsert_domain_risk(target, category, target_score, reason)
+        if record:
+            logged.append(record)
 
-    score = packet_component + byte_component + host_component + domain_component
-    return min(score, 70), {
+    return logged
+
+
+def _score_target_risk(item, live_score, breakdown):
+    share = float(item.get("share") or 0)
+    count = float(item.get("count") or 0)
+    surge = float(breakdown.get("packet_rate_ratio") or 0)
+    byte_surge = float(breakdown.get("byte_rate_ratio") or 0)
+    concentration = min(share * 45, 45)
+    volume = min(count * 1.4, 25)
+    surge_score = min(max(surge - 1, 0) * 10, 18)
+    byte_surge_score = min(max(byte_surge - 1, 0) * 7, 12)
+    live_pressure = min(float(live_score or 0) * 0.35, 25)
+    return int(min(round(concentration + volume + surge_score + byte_surge_score + live_pressure), 100))
+
+
+def _category_for_domain_score(score):
+    if score >= 70:
+        return "high"
+    if score >= 40:
+        return "moderate"
+    return "safe"
+
+
+def _domain_risk_reason(item, score, breakdown):
+    target = item.get("target") or "target"
+    share = int(round(float(item.get("share") or 0) * 100))
+    count = int(item.get("count") or 0)
+    packet_ratio = breakdown.get("packet_rate_ratio", 0)
+    byte_ratio = breakdown.get("byte_rate_ratio", 0)
+    return (
+        f"{target} handled {share}% of the latest packet group "
+        f"({count} packets); packet surge x{packet_ratio}, byte surge x{byte_ratio}; "
+        f"domain score {score}."
+    )
+
+
+def _domain_warning_for_current_target(target):
+    record = fetch_domain_risk(target)
+    if not record or record.get("category") != "high":
+        return None
+    return {
+        "target": record["target"],
+        "category": record["category"],
+        "risk_score": record["risk_score"],
+        "reason": record["reason"],
+        "last_seen": record["last_seen"],
+        "event_count": record["event_count"],
+        "message": f"{record['target']} was previously classified as high risk.",
+    }
+
+
+def _smooth_live_risk(raw_score):
+    global _LAST_LIVE_RISK_SCORE, _LAST_LIVE_RISK_AT
+
+    now = time()
+    raw_score = min(max(float(raw_score), 0.0), 100.0)
+    if _LAST_LIVE_RISK_SCORE is None or (now - _LAST_LIVE_RISK_AT) > 30:
+        _LAST_LIVE_RISK_SCORE = raw_score
+    elif raw_score >= _LAST_LIVE_RISK_SCORE:
+        _LAST_LIVE_RISK_SCORE = (_LAST_LIVE_RISK_SCORE * 0.25) + (raw_score * 0.75)
+    else:
+        _LAST_LIVE_RISK_SCORE = (_LAST_LIVE_RISK_SCORE * 0.55) + (raw_score * 0.45)
+
+    _LAST_LIVE_RISK_AT = now
+    return _LAST_LIVE_RISK_SCORE
+
+
+def _traffic_risk_score(metrics):
+    current = metrics["current"]
+    baseline = metrics["baseline"]
+
+    packet_rate = float(current.get("packet_rate") or 0)
+    byte_rate = float(current.get("byte_rate") or 0)
+    packet_ratio = float(current.get("packet_rate_ratio") or 0)
+    byte_ratio = float(current.get("byte_rate_ratio") or 0)
+    top_target_share = float(current.get("top_target_share") or 0)
+    top_target_ratio = float(current.get("top_target_ratio") or 0)
+    unique_targets = float(current.get("unique_targets") or 0)
+    syn_count = float(current.get("syn_count") or 0)
+    rst_count = float(current.get("rst_count") or 0)
+    newest_packet_age = current.get("newest_packet_age")
+
+    activity_component = min(packet_rate * 2.2, 20) + min(byte_rate / 8192, 12)
+    surge_component = min(max(packet_ratio - 1.0, 0) * 12, 24)
+    byte_surge_component = min(max(byte_ratio - 1.0, 0) * 8, 16)
+    concentration_component = min(top_target_share * 18, 18)
+    target_surge_component = min(max(top_target_ratio - 1.0, 0) * 8, 16)
+    spread_component = min(unique_targets * 1.5, 8)
+    tcp_signal_component = min((syn_count * 1.5) + (rst_count * 1.0), 12)
+
+    score = (
+        activity_component
+        + surge_component
+        + byte_surge_component
+        + concentration_component
+        + target_surge_component
+        + spread_component
+        + tcp_signal_component
+    )
+
+    return min(score, 90), {
+        "packet_count": int(current.get("packet_count") or 0),
+        "baseline_packet_count": int(baseline.get("packet_count") or 0),
+        "total_bytes": int(current.get("total_bytes") or 0),
         "packet_rate": round(packet_rate, 3),
+        "baseline_packet_rate": round(float(baseline.get("packet_rate") or 0), 3),
+        "packet_rate_ratio": round(packet_ratio, 2),
         "byte_rate": round(byte_rate, 1),
-        "traffic_packet_score": int(round(packet_component)),
-        "traffic_byte_score": int(round(byte_component)),
-        "traffic_host_score": int(round(host_component)),
-        "traffic_domain_score": int(round(domain_component)),
+        "baseline_byte_rate": round(float(baseline.get("byte_rate") or 0), 1),
+        "byte_rate_ratio": round(byte_ratio, 2),
+        "top_target": current.get("top_target"),
+        "top_target_share": round(top_target_share, 2),
+        "top_target_ratio": round(top_target_ratio, 2),
+        "unique_targets": int(unique_targets),
+        "syn_count": int(syn_count),
+        "rst_count": int(rst_count),
+        "newest_packet_age": round(newest_packet_age, 1) if newest_packet_age is not None else None,
+        "traffic_activity_score": int(round(activity_component)),
+        "traffic_surge_score": int(round(surge_component)),
+        "traffic_byte_surge_score": int(round(byte_surge_component)),
+        "traffic_concentration_score": int(round(concentration_component)),
+        "traffic_target_surge_score": int(round(target_surge_component)),
+        "traffic_spread_score": int(round(spread_component)),
+        "traffic_tcp_signal_score": int(round(tcp_signal_component)),
     }
 
 
@@ -335,4 +486,5 @@ def api_report_summary():
 
 
 if __name__ == "__main__":
+    reset_runtime_capture_data()
     app.run(host="127.0.0.1", port=5000, debug=True)

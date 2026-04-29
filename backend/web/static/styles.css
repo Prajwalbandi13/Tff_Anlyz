@@ -306,6 +306,45 @@ textarea {
   font-size: 12px;
 }
 
+.hidden {
+  display: none !important;
+}
+
+.risk-warning {
+  margin-top: 16px;
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  align-items: center;
+  padding: 16px 18px;
+  border-radius: 18px;
+  border: 1px solid rgba(251, 113, 133, 0.42);
+  background: linear-gradient(135deg, rgba(127, 29, 29, 0.72), rgba(9, 17, 28, 0.96));
+  box-shadow: var(--shadow);
+}
+
+.risk-warning-title {
+  color: #fecdd3;
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-family: "IBM Plex Mono", monospace;
+}
+
+.risk-warning-copy {
+  margin-top: 6px;
+  color: var(--text);
+  line-height: 1.5;
+}
+
+.risk-warning-score {
+  min-width: 68px;
+  text-align: center;
+  font-size: 32px;
+  font-weight: 700;
+  color: #fecdd3;
+}
+
 .panel-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

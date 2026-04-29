@@ -107,6 +107,20 @@ def initialize_database():
         """
     )
 
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS domain_risk_intelligence (
+            target TEXT PRIMARY KEY,
+            category TEXT,
+            risk_score INTEGER,
+            reason TEXT,
+            first_seen REAL,
+            last_seen REAL,
+            event_count INTEGER DEFAULT 1
+        )
+        """
+    )
+
     conn.commit()
 
     _safe_add_column(cursor, conn, "packets", "domain TEXT")
@@ -141,6 +155,9 @@ def initialize_database():
     )
     cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_alerts_type_pair ON alerts(alert_type, src_ip, dst_ip)"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_domain_risk_category ON domain_risk_intelligence(category)"
     )
     conn.commit()
     conn.close()
@@ -476,6 +493,76 @@ def clear_packets_and_alerts(clear_features=False):
     conn.close()
 
 
+def reset_runtime_capture_data():
+    clear_packets_and_alerts(clear_features=True)
+
+
+def upsert_domain_risk(target, category, risk_score, reason):
+    if not target:
+        return None
+
+    now = time()
+    conn = get_connection()
+    existing = conn.execute(
+        """
+        SELECT target, category, risk_score
+        FROM domain_risk_intelligence
+        WHERE target = ?
+        """,
+        (target,),
+    ).fetchone()
+
+    if existing:
+        category_rank = {"safe": 1, "moderate": 2, "high": 3}
+        existing_category = existing["category"] or "safe"
+        final_category = category
+        if category_rank.get(existing_category, 0) > category_rank.get(category, 0):
+            final_category = existing_category
+        final_score = max(int(existing["risk_score"] or 0), int(risk_score or 0))
+        conn.execute(
+            """
+            UPDATE domain_risk_intelligence
+            SET category = ?,
+                risk_score = ?,
+                reason = ?,
+                last_seen = ?,
+                event_count = COALESCE(event_count, 1) + 1
+            WHERE target = ?
+            """,
+            (final_category, final_score, reason, now, target),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO domain_risk_intelligence (
+                target, category, risk_score, reason, first_seen, last_seen, event_count
+            ) VALUES (?, ?, ?, ?, ?, ?, 1)
+            """,
+            (target, category, int(risk_score or 0), reason, now, now),
+        )
+
+    conn.commit()
+    conn.close()
+    return fetch_domain_risk(target)
+
+
+def fetch_domain_risk(target):
+    if not target:
+        return None
+
+    conn = get_connection()
+    row = conn.execute(
+        """
+        SELECT target, category, risk_score, reason, first_seen, last_seen, event_count
+        FROM domain_risk_intelligence
+        WHERE target = ?
+        """,
+        (target,),
+    ).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
 def fetch_dashboard_summary(range_seconds=3600):
     cutoff = time() - range_seconds
     conn = get_connection()
@@ -508,6 +595,116 @@ def fetch_dashboard_summary(range_seconds=3600):
         "unique_domains": packet_row["unique_domains"] if packet_row else 0,
         "alert_count": alert_row["alert_count"] if alert_row else 0,
     }
+
+
+def fetch_live_risk_metrics(current_packet_count=30, baseline_packet_count=90):
+    """
+    Builds live risk inputs from the newest packets, not from the selected
+    dashboard range. The newest packet group is compared with the previous
+    packet group so bursts toward one site/host are visible quickly.
+    """
+    limit = current_packet_count + baseline_packet_count
+    conn = get_connection()
+    rows = conn.execute(
+        """
+        SELECT timestamp, src_ip, dst_ip, protocol, size, domain, tcp_flags
+        FROM packets
+        ORDER BY timestamp DESC
+        LIMIT ?
+        """,
+        (limit,),
+    ).fetchall()
+    conn.close()
+
+    packets = [dict(row) for row in rows]
+    current_packets = packets[:current_packet_count]
+    baseline_packets = packets[current_packet_count:]
+
+    current = _packet_group_metrics(current_packets)
+    baseline = _packet_group_metrics(baseline_packets)
+    current["newest_packet_age"] = max(time() - current["newest_timestamp"], 0) if current["newest_timestamp"] else None
+
+    current_rate = current["packet_rate"]
+    baseline_rate = baseline["packet_rate"]
+    current_byte_rate = current["byte_rate"]
+    baseline_byte_rate = baseline["byte_rate"]
+
+    current["packet_rate_ratio"] = _safe_ratio(current_rate, baseline_rate)
+    current["byte_rate_ratio"] = _safe_ratio(current_byte_rate, baseline_byte_rate)
+    current["top_target_ratio"] = _safe_ratio(
+        current["top_target_count"],
+        max(baseline["top_target_count"], 1),
+    )
+
+    return {
+        "current": current,
+        "baseline": baseline,
+    }
+
+
+def _packet_group_metrics(packets):
+    if not packets:
+        return {
+            "packet_count": 0,
+            "total_bytes": 0,
+            "duration_seconds": 0,
+            "packet_rate": 0,
+            "byte_rate": 0,
+            "unique_src_ips": 0,
+            "unique_dst_ips": 0,
+            "unique_targets": 0,
+            "top_target": None,
+            "top_target_count": 0,
+            "top_target_share": 0,
+            "top_targets": [],
+            "tcp_count": 0,
+            "udp_count": 0,
+            "syn_count": 0,
+            "rst_count": 0,
+            "newest_timestamp": 0,
+        }
+
+    timestamps = [float(packet["timestamp"] or 0) for packet in packets]
+    duration = max(max(timestamps) - min(timestamps), 1.0)
+    total_bytes = sum(int(packet["size"] or 0) for packet in packets)
+    targets = [
+        packet.get("domain") or packet.get("dst_ip") or "unknown"
+        for packet in packets
+    ]
+    target_counts = Counter(targets)
+    top_target, top_target_count = target_counts.most_common(1)[0]
+    tcp_flags = [str(packet.get("tcp_flags") or "") for packet in packets]
+
+    return {
+        "packet_count": len(packets),
+        "total_bytes": total_bytes,
+        "duration_seconds": round(duration, 3),
+        "packet_rate": len(packets) / duration,
+        "byte_rate": total_bytes / duration,
+        "unique_src_ips": len({packet.get("src_ip") for packet in packets if packet.get("src_ip")}),
+        "unique_dst_ips": len({packet.get("dst_ip") for packet in packets if packet.get("dst_ip")}),
+        "unique_targets": len(target_counts),
+        "top_target": top_target,
+        "top_target_count": top_target_count,
+        "top_target_share": top_target_count / len(packets),
+        "top_targets": [
+            {"target": target, "count": count, "share": count / len(packets)}
+            for target, count in target_counts.most_common(5)
+        ],
+        "tcp_count": sum(1 for packet in packets if packet.get("protocol") == "TCP"),
+        "udp_count": sum(1 for packet in packets if packet.get("protocol") == "UDP"),
+        "syn_count": sum(1 for flags in tcp_flags if "S" in flags and "A" not in flags),
+        "rst_count": sum(1 for flags in tcp_flags if "R" in flags),
+        "newest_timestamp": max(timestamps),
+    }
+
+
+def _safe_ratio(current_value, baseline_value):
+    if current_value <= 0:
+        return 0
+    if baseline_value <= 0:
+        return current_value
+    return current_value / baseline_value
 
 
 def fetch_traffic_timeline(range_seconds=3600, bucket_seconds=300):

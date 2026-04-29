@@ -17,6 +17,7 @@ const els = {
   riskScore: document.getElementById("riskScore"),
   riskLevel: document.getElementById("riskLevel"),
   riskCard: document.getElementById("riskCard"),
+  riskWarning: document.getElementById("riskWarning"),
   summaryPackets: document.getElementById("summaryPackets"),
   summaryBytes: document.getElementById("summaryBytes"),
   summaryAlerts: document.getElementById("summaryAlerts"),
@@ -138,15 +139,37 @@ function renderRisk(score, label) {
   els.riskCard.classList.add(riskClassForScore(value));
 }
 
+function renderRiskWarning(warning) {
+  if (!warning) {
+    els.riskWarning.classList.add("hidden");
+    els.riskWarning.innerHTML = "";
+    return;
+  }
+
+  els.riskWarning.classList.remove("hidden");
+  els.riskWarning.innerHTML = `
+    <div>
+      <div class="risk-warning-title">Previously high-risk destination</div>
+      <div class="risk-warning-copy">
+        ${escapeHtml(warning.target)} may be risky. ${escapeHtml(warning.reason || warning.message || "")}
+      </div>
+    </div>
+    <div class="risk-warning-score">${formatNumber(warning.risk_score || 0)}</div>
+  `;
+}
+
 function renderSummary(data) {
   const summary = data.summary || {};
   const risk = data.risk || {};
   const breakdown = data.status_breakdown || {};
   const detectorBreakdown = risk.detector_breakdown || {};
-  const riskWindow = risk.window_seconds ?? 3;
-  const riskNote = `${risk.level ?? "Low"} | ${riskWindow}s traffic ${detectorBreakdown.traffic_score ?? 0} | alerts ${summary.alert_count ?? 0}`;
+  const topTarget = detectorBreakdown.top_target || "live traffic";
+  const riskNote =
+    `${risk.level ?? "Low"} | traffic ${detectorBreakdown.traffic_score ?? 0}` +
+    ` | ${topTarget}`;
 
   renderRisk(risk.score ?? 0, riskNote);
+  renderRiskWarning(risk.domain_warning || null);
   els.summaryPackets.textContent = formatNumber(summary.packet_count);
   els.summaryBytes.textContent = formatBytes(summary.total_bytes);
   els.summaryAlerts.textContent = formatNumber(summary.alert_count);
